@@ -2,11 +2,16 @@
 
   python -m dancebuddy check                          # is everything installed and configured?
 
+The whole pipeline from a request (the agent finds the files and runs every stage):
+  python -m dancebuddy go "make plush_soft dance to assets/dance2.mp4 and keep spinning"
+  python -m dancebuddy chat                           # the same, as a conversation
+
 Per dance:
   python -m dancebuddy perceive VIDEO runs/my          # perception: pose -> keypoints + dance score
   python -m dancebuddy agent    runs/my                # the agent: read, plan, act, check, look, revise
   python -m dancebuddy render   runs/my                # executor: render the agent's result (Cycles, 30 fps)
   python -m dancebuddy compose  runs/my                # dancer | agent side by side
+  python -m dancebuddy overlay  runs/my                # or: the character inside the dancer's own video
   python -m dancebuddy demo     VIDEO runs/my          # all of the above, in order
   python -m dancebuddy replay   runs/my PLAN.json      # carry out a saved plan again, without the LLM
 
@@ -17,7 +22,7 @@ Characters (once each):
   python -m dancebuddy character puppet  PICTURE assets/blob           # a picture as a rigged 2D cut-out
   python -m dancebuddy character card    assets/plush_soft             # describe its body (vision model)
 
-Evaluation (baselines, data, metrics) is a separate module: python -m evaluation --help
+Evaluation (baselines, data, metrics) is a separate module: python -m dancebuddy.evaluation --help
 """
 
 from __future__ import annotations
@@ -26,8 +31,8 @@ import argparse
 import json
 from pathlib import Path
 
-from dancebuddy.executor.render import blender_cmd, compose, render_system, run
-from dancebuddy.knowledge import character
+from dancebuddy.agent.tools.render import blender_cmd, compose, render_system, run
+from dancebuddy.agent.tools.character import spec as character
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CHAR = ROOT / "assets" / "plush_soft"
@@ -73,7 +78,7 @@ def cmd_check(a):
 # ------------------------------------------------------------------ per dance
 
 def cmd_perceive(a):
-    from dancebuddy.perception.video import perceive
+    from dancebuddy.agent.tools.perception.video import perceive
     Path(a.run).mkdir(parents=True, exist_ok=True)
     perceive(a.video, a.run, a.max_seconds)
     if Path(a.video).exists():
@@ -81,23 +86,24 @@ def cmd_perceive(a):
 
 
 def cmd_agent(a):
-    from dancebuddy.perception.video import load_keypoints
-    from dancebuddy.planner.loop import run_agent
+    """The agent with only the dance tools, on a perceived run and a rigged character."""
+    from dancebuddy.agent.session import plan_dance
+    from dancebuddy.agent.tools.perception.video import load_keypoints
     run_dir = Path(a.run)
     score = json.loads((run_dir / "dance_score.json").read_text())
     source = (run_dir / "source.txt").read_text().strip() if (run_dir / "source.txt").exists() else score.get("source")
-    run_agent(load_keypoints(run_dir / "keypoints.npz"), score, character.rig(a.char), character.spec(a.char),
-              run_dir / a.name, max_attempts=a.attempts, model=a.model, blend=character.blend(a.char),
-              source=source if source and Path(source).exists() else None, max_looks=a.looks,
-              use_looks=not a.no_looks, use_geometry=not a.no_geometry, use_moves=not a.no_moves)
+    plan_dance(load_keypoints(run_dir / "keypoints.npz"), score, character.rig(a.char), character.spec(a.char),
+               run_dir / a.name, max_attempts=a.attempts, model=a.model, blend=character.blend(a.char),
+               source=source if source and Path(source).exists() else None, max_looks=a.looks,
+               use_looks=not a.no_looks, use_geometry=not a.no_geometry, use_moves=not a.no_moves)
 
 
 def cmd_replay(a):
     """Carry out a saved plan (e.g. an agent's plan.json) again, without the LLM, and check it."""
-    from dancebuddy.critics.numbers import check_curves
-    from dancebuddy.executor.retarget import retarget
-    from dancebuddy.perception.signals import compute_signals
-    from dancebuddy.perception.video import load_keypoints
+    from dancebuddy.agent.tools.dance.checks import check_curves
+    from dancebuddy.agent.tools.dance.retarget import retarget
+    from dancebuddy.agent.tools.perception.signals import compute_signals
+    from dancebuddy.agent.tools.perception.video import load_keypoints
     run_dir = Path(a.run)
     score = json.loads((run_dir / "dance_score.json").read_text())
     kp, rig = load_keypoints(run_dir / "keypoints.npz"), character.rig(a.char)
@@ -106,17 +112,26 @@ def cmd_replay(a):
     out = run_dir / a.name
     out.mkdir(exist_ok=True)
     (out / "curves.json").write_text(json.dumps(curves))
-    (out / "checks.json").write_text(json.dumps(check_curves(curves, score, rig, character.spec(a.char)), indent=1))
+    (out / "checks.json").write_text(json.dumps(check_curves(curves, score, rig, character.spec(a.char), plan=json.loads(Path(a.plan).read_text())), indent=1))
     print(f"replay: {curves['n_frames']} frames -> {out}")
 
 
 def cmd_render(a):
     for s in a.systems:
-        render_system(Path(a.run), s, a.char, a.engine, a.width, a.height, a.fps, a.preview, a.max_frames)
+        render_system(Path(a.run), s, a.char, a.engine, a.width, a.height, a.fps, a.preview, a.max_frames,
+                      a.transparent)
 
 
 def cmd_compose(a):
     compose(Path(a.run), a.systems, a.preview, a.height)
+
+
+def cmd_overlay(a):
+    from dancebuddy.agent.tools.overlay import overlay
+    for s in a.systems:
+        if a.char is not None:
+            render_system(Path(a.run), s, a.char, a.engine, a.width, a.height, 30, a.preview, a.max_frames, True)
+        overlay(Path(a.run), s, a.preview, a.scale, a.depth, a.side, shadow=not a.no_shadow)
 
 
 def cmd_demo(a):
@@ -125,6 +140,16 @@ def cmd_demo(a):
                                  no_looks=False, no_geometry=False, no_moves=False))
     render_system(Path(a.run), "agent", a.char, a.engine, a.width, a.height, 30, a.preview)
     compose(Path(a.run), ["agent"], a.preview, a.height)
+
+
+def cmd_go(a):
+    from dancebuddy.chat import go
+    go(" ".join(a.request), model=a.model, verbose=a.verbose)
+
+
+def cmd_chat(a):
+    from dancebuddy.chat import chat
+    chat(model=a.model, first=" ".join(a.request) or None, verbose=a.verbose)
 
 
 # ------------------------------------------------------------------ characters
@@ -145,15 +170,15 @@ def cmd_char_capsule(a):
 
 
 def cmd_char_puppet(a):
-    from dancebuddy.characters.puppet import cut_out
-    from dancebuddy.knowledge.card import build_card
+    from dancebuddy.agent.tools.character.puppet import cut_out
+    from dancebuddy.agent.tools.character.card import build_card
     cut_out(a.image, a.out)
     run(blender_cmd("make_puppet.py", ["--out", str(a.out), "--engine", a.engine]))
     build_card(Path(str(a.out) + "_rig.json"), character.card_path(Path(a.out)), use_vlm=not a.no_vlm)
 
 
 def cmd_char_card(a):
-    from dancebuddy.knowledge.card import build_card
+    from dancebuddy.agent.tools.character.card import build_card
     card = build_card(Path(str(a.char) + "_rig.json"), character.card_path(Path(a.char)), use_vlm=not a.no_vlm)
     print(json.dumps(card.get("description"), indent=1))
 
@@ -183,6 +208,9 @@ def main(argv=None):
         s.add_argument("--attempts", type=int, default=4, help="plans the agent may submit")
         s.add_argument("--looks", type=int, default=4, help="times the agent may look at rendered frames")
 
+    for name, fn, n in (("go", cmd_go, "+"), ("chat", cmd_chat, "*")):
+        s = add(sub, name, fn); s.add_argument("request", nargs=n); s.add_argument("--model")
+        s.add_argument("--verbose", action="store_true", help="show tool calls and command output live")
     s = add(sub, "check", cmd_check); s.add_argument("--llm", action="store_true", help="also make one small LLM call")
     s = add(sub, "perceive", cmd_perceive, "video", "run"); s.add_argument("--max-seconds", type=float)
     s = add(sub, "agent", cmd_agent, "run"); char_opt(s); agent_opts(s)
@@ -195,9 +223,18 @@ def main(argv=None):
     s = add(sub, "render", cmd_render, "run"); char_opt(s); render_opts(s)
     s.add_argument("--systems", nargs="+", default=["agent"]); s.add_argument("--max-frames", type=int, default=0)
     s.add_argument("--fps", type=float, default=30, help="render frame rate (0 = the clip's own; default 30)")
-    s.add_argument("--preview", action="store_true", help="quick untextured preview into <system>/preview")
+    s.add_argument("--preview", action="store_true", help="quick half-size preview into <system>/preview")
+    s.add_argument("--transparent", action="store_true", help="character only, clear background (for overlay)")
     s = add(sub, "compose", cmd_compose, "run"); s.add_argument("--systems", nargs="+", default=["agent"])
     s.add_argument("--preview", action="store_true"); s.add_argument("--height", type=int, default=960)
+    s = add(sub, "overlay", cmd_overlay, "run"); render_opts(s)
+    s.add_argument("--char", type=Path, help="render the transparent frames with this character first")
+    s.add_argument("--systems", nargs="+", default=["agent"]); s.add_argument("--max-frames", type=int, default=0)
+    s.add_argument("--preview", action="store_true")
+    s.add_argument("--scale", type=float, default=0.3, help="character height / dancer height (before depth)")
+    s.add_argument("--depth", type=float, default=1.12, help="1 = level with the dancer; more = in front, less = behind")
+    s.add_argument("--side", default="auto", choices=["auto", "left", "right"])
+    s.add_argument("--no-shadow", action="store_true")
     s = add(sub, "demo", cmd_demo, "video", "run"); char_opt(s); render_opts(s); agent_opts(s)
     s.add_argument("--max-seconds", type=float); s.add_argument("--preview", action="store_true")
 

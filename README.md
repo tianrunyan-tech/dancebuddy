@@ -1,113 +1,115 @@
-# DanceBuddy
+# DanceBuddy Agent
 
-**An agent that makes a non-humanoid character dance along with a human dancer.** (CS329Z, Fall 2026)
+**An agent that makes a non-humanoid character dance along with a human dancer.** CS329Z, Fall 2026.
+Tianrun Yan, Jackson Fang, Xi Liu.
 
-Input: a video of one person dancing. Output: a video of a plush character (no legs, no neck, soft arms) dancing
-the same dance, side by side with the dancer.
+**The target scenario:** a plush toy (a soft body with no legs and no neck) dances along with a person in a video,
+in the same rhythm. The output is the dancer and the plush side by side. On top of that you can ask for motions the
+dancer does not make, such as spinning the whole time.
 
-## 1. Setup
+You tell the agent where the dance video and the plush are. It decides the steps itself and carries them out with
+tools: it reads the dance, prepares the character, plans the motion, checks and revises it, and renders the video.
 
-Requirements are Python 3.13, [uv](https://docs.astral.sh/uv/), FFmpeg, and Blender. Install FFmpeg through your system package manager and make sure `ffmpeg` is on your path.
+## Setup
 
-```bash
-git clone https://github.com/tianrunyan-tech/dancebuddy.git
-cd dancebuddy
-uv sync
-```
-
-Use an installed Blender application by setting its executable path. For example, on macOS:
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and FFmpeg (`brew install ffmpeg`), then:
 
 ```bash
-export BLENDER=/Applications/Blender.app/Contents/MacOS/Blender
+git clone https://github.com/jacksonfang0205/dancebuddy_agent.git
+cd dancebuddy_agent
+uv sync --extra render          # Python packages and Blender (bpy)
+cp .env.example .env            # add your OPENROUTER_API_KEY
+uv run python -m dancebuddy check
+uv run pytest                   # offline tests, no keys needed
 ```
 
-Alternatively, install the repository's optional Blender Python dependency:
+Videos are not in the repository. Put a short single-dancer clip in `data/videos/`, for example `dance.mp4` from our
+[Google Drive folder](https://drive.google.com/drive/folders/13GeHAkxMEQeliprKsiq4-0cibBo163s2?usp=sharing).
+
+## Run
+
+Tell the agent **where the dance video is** and **which plush to use**, either a rigged character in `assets/`
+(e.g. `plush_soft`) or the path to a `.glb` model. It reads those files from the paths you give; if you leave one
+out it searches for it and tells you what it picked.
+
+Talk to the agent:
 
 ```bash
-uv sync --extra render
+uv run python -m dancebuddy chat
 ```
 
-Configure OpenRouter in a local `.env` file:
+```
+you> The dance is data/videos/dance.mp4 and the plush is assets/plush_soft. Dance along with the dancer.
+you> Now make a second version that keeps spinning slowly the whole time.
+you> Try my own plush instead: /path/to/my_plush.glb
+```
+
+Or give it one request:
 
 ```bash
-cp .env.example .env
+uv run python -m dancebuddy go "the dance is data/videos/dance.mp4, the plush is assets/plush_soft: dance along"
 ```
 
-```dotenv
-OPENROUTER_API_KEY=your-key
-DANCEBUDDY_MODEL=openai/gpt-6-sol
+The result is `runs/<dance>/side_by_side_<version>_preview.mp4`, a half-size coloured preview. Ask for "the final
+render" to get it full size. A request costs about $0.10 to $0.25.
+
+## What the agent does
+
+The agent is an LLM (via OpenRouter) in a tool-calling loop. It chooses which tools to call and in what order; the
+tools are:
+
+| Tool | What it does |
+|---|---|
+| `find_files`, `list_characters` | find dance videos and `.glb` models; list the plush characters that are already rigged |
+| `detect_pose` | MediaPipe pose on the video, then beats, accents, move units and the dancer's signals (only to copy a dancer) |
+| `detect_beats` | the music alone (tempo, beats, downbeats, strong beats) from a song or a video's sound |
+| `describe_segment` | a vision model describes a stretch of video (turns, floor work, hidden limbs) |
+| `new_dance` | a run with no dancer, on the music's beats or a tempo, for the agent to compose with its plan |
+| `import_character` | import a `.glb` and build the soft rig (works best on plush-like bodies with blue arms) |
+| `open_dance` | load a perceived dance and a character, which unlocks the dance tools below |
+| `get_dance_score`, `get_dance_signals`, `get_leg_events`, `get_character_spec`, `get_plan_format` | read the dance and the plush's body |
+| `submit_plan` | apply a plan (per move unit: body, arms, groove, head and travel; leg moves; accent hits; extra motions `spin`, `bounce`, `sway`, `freeze`, `still`) and get the checks back: accents, completeness, in frame, range, and whether each requested motion happened |
+| `check_arm_geometry` | find arms folding or sinking into the body, without rendering |
+| `look_at_frames` | render chosen frames next to the dancer and get a vision model's review |
+| `keep_attempt` | save the chosen plan as a version |
+| `render_video` | render a version in Blender and put it next to the dancer (preview or final) |
+| `view_image` | look at a character view or a rendered frame |
+| `run_shell`, `run_python` | anything the other tools don't cover: inspect files, compute something, run a project command |
+| `ask_user` | ask you a question (chat only) |
+
+With `TRIPO_API_KEY` in `.env` it also gets `create_character_from_text`, `create_character_from_image` and
+`segment_character` to make a new plush. The Tripo key is not shared in the repository: if you need one, ask Jackson Fang
+and put it in your own `.env` (git-ignored, never commit it). Everything else works without it.
+
+`run_shell` refuses commands that delete files, push, or install packages. The terminal shows only the conversation (add `--verbose` to see tool calls and command output live). Each
+conversation, with every tool call, is saved in `runs/sessions/` with a log of everything the tools printed.
+
+## Repository layout
+
 ```
-
-Choose an OpenRouter model that supports tool calling and image input for visual review. Requests are cached locally. Token usage and reported costs are recorded in `.cache/llm/ledger.jsonl`, and each agent run records its own cost summary.
-
-Run the offline tests:
-
-```bash
-uv run pytest
+README.md  pyproject.toml  .env.example
+dancebuddy/
+  __main__.py             command line: go, chat, and the single steps (perceive, agent, render, character, ...)
+  chat.py                 talk to the agent in the terminal (chat) or give it one request (go)
+  llm.py                  OpenRouter client: tool calling, response cache, cost ledger
+  user.py                 who answers ask_user: ConsoleUser, NoUser, ScriptedUser
+  sandbox.py              run_terminal: the guarded shell behind run_shell
+  agent/
+    session.py            AgentSession: the tool-calling loop
+    registry.py           Tool, ToolRegistry: tool schemas for the model and the dispatch
+    prompts.py            the agent's instructions
+    tools/                what the agent can call
+      workspace.py        find_files, run_shell, run_python
+      perception/         detect_pose (MediaPipe pose -> beats, accents, move units, signals), detect_beats
+                          (music.py), describe_segment
+      character/          list_characters, import_character (soft rig), Tripo tools, rig and motion spec
+      dance/              new_dance (compose.py), open_dance, get_*, submit_plan, check_arm_geometry, look_at_frames, keep_attempt;
+                          the plan, plan -> motion curves, the checks
+      render.py           render_video: Blender render and side-by-side video
+  blender/                scripts the tools run inside Blender (rigging, posing, rendering, mesh checks)
+data/
+  videos/                 your dance clips (git-ignored)
+assets/                   rigged plush characters, motion specs, rendered views, the MediaPipe model
+tests/                    offline tests: mocked LLM and Tripo, no keys needed
+runs/                     everything the agent writes (git-ignored)
 ```
-
-The tests use synthetic data and mocked model responses. They cover the planner baseline, retargeting, tool behavior, motion-language parsing, CLI options, and evaluation metrics.
-
-## 2. Run a dance
-
-The bundled default character is `assets/plush_soft`. A run starts from either your own dance video or the built-in synthetic dancer.
-
-**With your own video.** Use a video of one person with the whole body in view, filmed from the front, 10–30 seconds long. Use a fresh run directory for each source video, because perception reuses cached keypoints in an existing directory.
-
-```bash
-uv run python -m dancebuddy perceive path/to/dance.mp4 runs/my_dance
-```
-
-**Without a video.** The repository generates a 12-second synthetic dance and its perception in `runs/synth`. Use `runs/synth` in place of `runs/my_dance` in the commands below.
-
-```bash
-uv run python -m evaluation prepare --dance synth
-```
-
-Then run the agent and preview the result:
-
-```bash
-uv run python -m dancebuddy agent runs/my_dance --attempts 4 --looks 4
-uv run python -m dancebuddy render runs/my_dance --preview
-uv run python -m dancebuddy compose runs/my_dance --preview
-```
-
-The preview uses Workbench at half the requested dimensions. Its side-by-side video is saved to `runs/my_dance/side_by_side_preview.mp4`.
-
-For a textured render:
-
-```bash
-uv run python -m dancebuddy render runs/my_dance --engine eevee
-uv run python -m dancebuddy compose runs/my_dance
-```
-
-The final video is saved to `runs/my_dance/side_by_side.mp4`. Rendering defaults to Cycles and a target of 30 fps. Frame-rate reduction uses an integer sampling step based on the source rate.
-
-The full workflow is also available as one command:
-
-```bash
-uv run python -m dancebuddy demo path/to/dance.mp4 runs/another_dance --preview
-```
-
-## 3. Reproduce the evaluation
-
-Systems: `pose_copy`, `plain_copy`, `planner` (baselines), `agent`, `agent_no_looks`, `agent_no_moves`,
-`agent_numbers` (ablations).
-
-**Exact numbers (no key, no videos).** The reported runs are committed in `evaluation/results/paper/runs/`:
-
-```bash
-uv run python -m evaluation metrics --runs evaluation/results/paper/runs --arms --out evaluation/results/paper/recomputed.json
-diff evaluation/results/paper/results.md evaluation/results/paper/recomputed.md
-```
-
-**From scratch.** Put the videos listed in `evaluation/data/dances.json` at their paths, then:
-
-```bash
-uv run python -m evaluation prepare
-uv run python -m evaluation run            # --systems ..., --dance <id>, --no-llm, --force
-uv run python -m evaluation metrics --arms # -> evaluation/results/results.{json,md}
-```
-
-LLM systems are nondeterministic, so these numbers will be close to, not identical with, the reported ones.
-`evaluation export --name <name>` saves a run set (no videos) to `evaluation/results/<name>/`.

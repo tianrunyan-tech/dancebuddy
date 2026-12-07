@@ -1,0 +1,92 @@
+"""Tripo client and the agent's character tools, against a mocked Tripo API (no key, no network)."""
+
+import json
+
+import httpx
+import pytest
+
+from dancebuddy.agent.tools.character.make import CHARACTER_SPECS, CharacterTools
+from dancebuddy.agent.tools.character.tripo import Tripo, TripoError
+
+TASK = "123e4567-e89b-42d3-a456-426614174000"
+
+
+def fake_api(seen, fail=False):
+    polls = {"n": 0}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append((req.method, req.url.path, req.content))
+        if req.url.path == "/v3/files":
+            return httpx.Response(200, json={"code": 0, "data": {"file_token": "file_abc"}})
+        if req.method == "POST":
+            return httpx.Response(200, json={"code": 0, "data": {"task_id": TASK}})
+        if req.url.path == f"/v3/tasks/{TASK}":
+            polls["n"] += 1
+            if polls["n"] < 2:
+                return httpx.Response(200, json={"code": 0, "data": {"task_id": TASK, "status": "running"}})
+            if fail:
+                return httpx.Response(200, json={"code": 0, "data": {"task_id": TASK, "status": "failed",
+                                                                        "error_message": "bad input"}})
+            return httpx.Response(200, json={"code": 0, "data": {
+                "task_id": TASK, "status": "success", "credits_consumed": 30,
+                "output": {"model_url": "https://cdn.tripo3d.ai/out.glb"}}})
+        if req.url.host == "cdn.tripo3d.ai":
+            return httpx.Response(200, content=b"glTF-binary")
+        return httpx.Response(404, json={"code": 1, "message": "not found"})
+
+    return httpx.Client(transport=httpx.MockTransport(handler))
+
+
+def test_segment_runs_submit_poll_download(tmp_path):
+    seen = []
+    t = Tripo("k", client=fake_api(seen), poll_s=0)
+    res = t.segment("task:" + TASK, tmp_path / "seg.glb")
+    assert (tmp_path / "seg.glb").read_bytes() == b"glTF-binary"
+    assert res["task_id"] == TASK and res["credits"] == 30
+    body = json.loads(seen[0][2])
+    assert seen[0][1] == "/v3/mesh/segment" and body["input"] == TASK
+
+
+def test_local_image_is_uploaded(tmp_path):
+    seen = []
+    img = tmp_path / "pic.png"
+    img.write_bytes(b"\x89PNG")
+    Tripo("k", client=fake_api(seen), poll_s=0).image_to_model(str(img), tmp_path / "m.glb")
+    assert seen[0][1] == "/v3/files"
+    assert json.loads(seen[1][2])["input"] == "file_abc"
+
+
+def test_rig_humanoid_uses_biped_mixamo(tmp_path):
+    seen = []
+    Tripo("k", client=fake_api(seen), poll_s=0).rig("https://x/m.glb", tmp_path / "r.glb")
+    body = json.loads(seen[0][2])
+    assert body["rig_type"] == "biped" and body["spec"] == "mixamo"
+
+
+def test_failed_task_is_reported_to_the_agent(tmp_path):
+    box = CharacterTools("blob", tmp_path, Tripo("k", client=fake_api([], fail=True), poll_s=0))
+    out = json.loads(box.call("create_character_from_text", {"prompt": "a blob"}))
+    assert "bad input" in out["error"]
+
+
+def test_tools_are_registered():
+    assert set(CHARACTER_SPECS) == {"create_character_from_text", "create_character_from_image", "segment_character",
+                          "rig_humanoid", "import_and_rig_soft"}
+    with pytest.raises(TripoError):
+        Tripo("k", client=fake_api([]), poll_s=0).as_input("not-a-file")
+
+
+def test_one_agent_offers_tripo_tools_and_dance_tools(monkeypatch):
+    """One agent: with a Tripo key it can make a character; the dance tools appear once a dance is open, and the
+    dance-only setting (the evaluation) offers nothing but the dance tools."""
+    from dancebuddy.agent.session import AgentSession
+    from dancebuddy.agent.tools import build_tools
+    from dancebuddy.agent.tools.dance import SPECS as DANCE_SPECS
+
+    monkeypatch.setenv("TRIPO_API_KEY", "k")
+    names = build_tools(AgentSession()).names()
+    assert "segment_character" in names and "import_character" in names and "detect_pose" in names
+    assert "submit_plan" not in names
+    assert "open_dance first" in json.loads(AgentSession(log=lambda *_: None).call("submit_plan", {}))["error"]
+    assert build_tools(AgentSession(dance_only=True)).names() == []
+    assert set(DANCE_SPECS) >= {"submit_plan", "get_dance_score"}
